@@ -7,130 +7,141 @@ from pyfr.cache import memoize
 from pyfr.mpiutil import get_comm_rank_root, mpi
 from pyfr.plugins.common import init_csv
 from pyfr.plugins.solver.base import BaseSolverPlugin
-from pyfr.plugins.solver.federrath_stir import StirGenerator
 from pyfr.quadrules import get_quadrule
 
 
-class FederrathCoeffs:
-    # Federrath's forcing_generator.F90 (federrath_stir.py, a bitwise-verified
-    # port) as the source of the Fourier coefficients. Records follow MAIN:
-    # init_stir, st_ounoiseinit, then per record st_ounoiseupdate and
-    # st_calcPhases, record 0 being the state after the first update. As in
-    # the FLASH reader of that file, record n = floor(t/dt) is held constant
-    # over [n dt, (n + 1) dt) and the acceleration is
-    #   a(x) = st_solweightnorm sum_m 2 st_ampl_m (aka_m cos k.x - akb_m sin k.x)
-    #        = sum_m Re(fhat_m e^{i k.x}),  fhat_m = 2 swn ampl_m (aka_m + i akb_m)
-    # The recursive OU state lives on the root rank only.
-    VERSION = 1
-
-    # forcing_generator.inp keys and the defaults of the shipped file
+class OUForcing:
+   
+    # Config keys 
     KEYS = {'velocity': '1.0', 'k_driv': '2.0', 'k_min': '1.0',
-            'k_max': '3.0', 'st_spectform': '1', 'st_power_law_exp': '1.5',
-            'st_angles_exp': '1.0', 'st_energy_coeff': '5.0e-3',
-            'st_seed': '140281', 'end_time': '10.0',
-            'nsteps_per_turnover_time': '10'}
+            'k_max': '3.0', 'st_spectform': '1', 'st_solweight': '0.5',
+            'st_energy_coeff': '5.0e-3', 'st_seed': '140281',
+            'end_time': '10.0', 'nsteps_per_turnover_time': '10'}
 
-    def __init__(self, inp, precision, boxlen):
-        self.inp, self.precision = dict(inp), precision
-        self.gen = g = StirGenerator(inp, precision)
-        g.init_stir()
-        self.seed_init = g.st_seed
+    # Park-Miller "minimal standard" generator, x <- 16807 x mod (2^31 - 1)
+    PM_A, PM_M = 16807, 2147483647
 
-        # MAIN: dt = end_time / nsteps
-        self.dt = g.end_time/g.r.R(g.nsteps)
-        self.dtk = float(self.dt)
+    def __init__(self, inp, L):
+        self.inp = inp
+        p = {k: float(v) for k, v in inp.items()}
+        if p['st_spectform'] not in {0, 1}:
+            raise ValueError('federrath: st_spectform must be 0 or 1')
+        self.seed_init = int(inp['st_seed'])
+        if not 0 < self.seed_init < self.PM_M:
+            raise ValueError(f'federrath: st_seed must be in [1, {self.PM_M})')
 
-        # Integer wave vectors for the kernel, k = 2 pi n / box-length
-        for lo, hi in ((g.xmin, g.xmax), (g.ymin, g.ymax), (g.zmin, g.zmax)):
-            if abs(float(hi - lo) - boxlen) > 1e-12*boxlen:
-                raise ValueError('federrath: xmax - xmin etc. must equal '
-                                 'box-length (cubic periodic box)')
-        n = np.array(g.st_mode, dtype=float)*boxlen/(2*math.pi)
-        self.modes = np.rint(n).astype(int)
-        if np.abs(n - self.modes).max() > 1e-9:
-            raise ValueError('federrath: modes are not integer wave vectors')
+      
+        twopi = 2*math.pi
+        v = p['velocity']
+        kmin, kmax = p['k_min']*twopi/L, p['k_max']*twopi/L
+        self.tau = tau = L/p['k_driv']/v
+        energy = p['st_energy_coeff']*(v*v*v)/L
 
-        self.scale = (2.0*float(g.st_solweightnorm)
-                      * np.array(g.st_ampl, dtype=float))
+       
+        end_time = p['end_time']*tau
+        nsteps = p['nsteps_per_turnover_time']*math.floor(end_time/tau + 0.5)
+        self.dt = end_time/nsteps
+
+       
+        self.sigma = math.sqrt(energy/tau)
+        self.zeta = z = p['st_solweight']
+        self.swn = math.sqrt(3.0)/math.sqrt(1.0 - 2.0*z + 3.0*(z*z))
+
+       
+        m = int(p['k_max']) + 2
+        npos = np.indices((m, m, m)).reshape(3, -1).T
+        kpos = twopi*npos/L
+        k = np.sqrt((kpos*kpos).sum(axis=1))
+        band = (kmin <= k) & (k <= kmax)
+        signs = np.array([[1, 1, 1], [1, -1, 1], [1, 1, -1], [1, -1, -1]])
+        self.modes = (npos[band, None]*signs).reshape(-1, 3)
+        self.kvec = (kpos[band, None]*signs).reshape(-1, 3)
+        k = k[band]
+
+      
+        kc, shape = kmin, 1.0
+        if p['st_spectform'] == 1:
+            kc = 0.5*(kmin + kmax)
+            parab = -4.0/((kmax - kmin)*(kmax - kmin))
+            shape = np.abs(parab*(k - kc)**2 + 1.0)
+        self.ampl = np.repeat(np.sqrt(shape)*(kc/k), 4)
+        self.scale = 2.0*self.swn*self.ampl
+        self.fingerprint = {'inp': inp, 'nmodes': len(self.modes)}
         self._cache = {}
-        self._head = None
 
-    def _fhat(self, aka, akb):
-        return self.scale[:, None]*(np.array(aka, dtype=float)
-                                    + 1j*np.array(akb, dtype=float))
+    def gauss(self, n):
+     
+        u = []
+        for _ in range(2*n):
+            self.seed = self.PM_A*self.seed % self.PM_M
+            u.append(min((1.0/self.PM_M)*self.seed, 1.0 - 1.2e-7))
+        return np.array([math.sqrt(2.0*math.log(1.0/u1))*math.cos(2*math.pi*u2)
+                         for u1, u2 in zip(u[::2], u[1::2])])
 
-    def _from_start(self):
-        g = self.gen
-        g.st_seed = self.seed_init
-        ou = g.st_ounoiseinit(6*g.st_nmodes, g.st_OUvar)
-        self._head = (-1, g.st_seed, ou)
-        self._cache = {}
+    def fhat(self, ou):
+   
+        k, z = self.kvec, self.zeta
+        kk = k[:, 0]*k[:, 0] + k[:, 1]*k[:, 1] + k[:, 2]*k[:, 2]
+        ab = []
+        for x in np.moveaxis(np.reshape(ou, (-1, 3, 2)), -1, 0):
+            kx = k[:, 0]*x[:, 0] + k[:, 1]*x[:, 1] + k[:, 2]*x[:, 2]
+            lng = k*kx[:, None]/kk[:, None]
+            ab.append(z*(x - lng) + (1.0 - z)*lng)
 
-    def _advance(self, n):
-        # Records are produced strictly in order; going back means a replay
-        if self._head is None or (n < self._head[0] and n not in self._cache):
-            self._from_start()
-        g = self.gen
-        step, g.st_seed, ou = self._head
-        ou = list(ou)
-        while step < n:
-            g.st_ounoiseupdate(ou, g.st_OUvar, self.dt, g.st_decay)
-            step += 1
-            aka, akb = g.st_calcPhases(ou)
-            self._cache[step] = (self._fhat(aka, akb), g.st_seed, list(ou))
-        self._head = (step, g.st_seed, ou)
+        return self.scale[:, None]*(ab[0] + 1j*ab[1])
 
     def record(self, n):
-        if n not in self._cache:
-            self._advance(n)
-        return self._cache[n][0]
+        if not self._cache or n < min(self._cache):
+            self.seed = self.seed_init
+            ou = self.sigma*self.gauss(6*len(self.kvec))
+            self._cache = {-1: (None, self.seed, ou)}
+
+        # Exact OU step over dt from the previous record
+        f = math.exp(-self.dt/self.tau)
+        c = self.sigma*math.sqrt(1.0 - f*f)
+        for i in range(max(self._cache) + 1, n + 1):
+            _, self.seed, ou = self._cache[i - 1]
+            ou = ou*f + c*self.gauss(len(ou))
+            self._cache[i] = (self.fhat(ou), self.seed, ou)
+
+        return self._cache[n]
 
     def window(self, n0, nrow):
-        # Rows hold [A_n, 0]: constant within each record
+       
         nm = len(self.modes)
         buf = np.zeros((nrow, 12*nm))
         for j in range(nrow):
-            a = self.record(n0 + j)
+            a = self.record(n0 + j)[0]
             buf[j, :6*nm] = np.stack([a.real, a.imag], axis=-1).ravel()
+        self._cache = {n: v for n, v in self._cache.items() if n >= n0}
 
         return buf
 
-    def evict(self, nmin):
-        for n in [n for n in self._cache if n < nmin]:
-            del self._cache[n]
-
-    def fingerprint(self):
-        return {'inp': self.inp, 'precision': self.precision,
-                'nmodes': len(self.modes)}
-
     def state(self, n):
-        # OU vector and ran1s seed after record n: everything the recursion
-        # needs (ran2 is only used inside init_stir)
-        self.record(n)
-        _, seed, ou = self._cache[n]
-        return {'version': self.VERSION, 'record': n, 'seed': seed,
-                'ou': [float(x).hex() for x in ou], **self.fingerprint()}
+       
+        _, seed, ou = self.record(n)
+        return {'record': n, 'seed': seed,
+                'ou': [float(x).hex() for x in ou], **self.fingerprint}
 
     def restore(self, doc):
-        if doc.get('version') != self.VERSION:
-            raise RuntimeError('federrath: incompatible forcing state')
-        for k, v in self.fingerprint().items():
+       
+        doc = doc | {'inp': {k: doc['inp'].get(k) for k in self.inp}}
+        for k, v in self.fingerprint.items():
             if doc.get(k) != v:
                 raise RuntimeError(f'federrath: {k} changed across restart; '
                                    'the stochastic sequence would not continue')
-        g = self.gen
-        R = g.r.R
-        ou = [R(float.fromhex(h)) for h in doc['ou']]
-        n = doc['record']
-        aka, akb = g.st_calcPhases(ou)
-        self._cache = {n: (self._fhat(aka, akb), doc['seed'], list(ou))}
-        self._head = (n, doc['seed'], ou)
+        ou = np.array([float.fromhex(h) for h in doc['ou']])
+        self._cache = {doc['record']: (self.fhat(ou), doc['seed'], ou)}
 
 
-class HITForcingWork:
-    # Volume averages of the energy-equation work term rho*u.f and of rho*E,
-    # integrated with the solution point quadrature (the norm in which the
-    # scheme conserves) and reduced per element on the backend
+
+
+
+
+
+
+class EnergySink:
+
     def __init__(self, intg, tplargs, extrns):
         self.backend = backend = intg.backend
         self._ele_banks = intg.system.ele_banks
@@ -212,17 +223,9 @@ class HITForcingPlugin(BaseSolverPlugin):
             raise ValueError('Invalid energy source; must be none, work or '
                              'work-sink')
 
-        # Federrath's forcing_generator.F90 sequence; keys as in its
-        # forcing_generator.inp, defaults those of the shipped file
-        inp = {k: cfg.get(sect, k, v) for k, v in FederrathCoeffs.KEYS.items()}
-        inp['ndim'] = '3'
-        inp['st_solweight'] = cfg.get(sect, 'st_solweight', '0.5')
-        for c in 'xyz':
-            inp[f'{c}min'] = cfg.get(sect, f'{c}min', '0.0')
-            inp[f'{c}max'] = cfg.get(sect, f'{c}max', repr(boxlen))
-        prec = cfg.get(sect, 'federrath-precision', 'double')
-        self.coeffs = FederrathCoeffs(inp, prec, boxlen)
-        self.dtk = dtk = self.coeffs.dtk
+        inp = {k: cfg.get(sect, k, v) for k, v in OUForcing.KEYS.items()}
+        self.coeffs = OUForcing(inp, boxlen)
+        self.dtk = dtk = self.coeffs.dt
         nmodes = len(self.coeffs.modes)
 
         # Knot rows needed to cover all stage times of one step
@@ -259,7 +262,7 @@ class HITForcingPlugin(BaseSolverPlugin):
         self._sink = energy == 'work-sink'
         if self._sink:
             self._lam = backend.matrix((1, 1))
-            self._work = HITForcingWork(intg, tplargs, dict(extrns))
+            self._work = EnergySink(intg, tplargs, dict(extrns))
             self._tprev = None
             self._init_stats(intg)
 
@@ -282,9 +285,9 @@ class HITForcingPlugin(BaseSolverPlugin):
                 eles.set_external(name, spec, value=value)
 
     def setup(self, sdata, prevcfg, serialiser):
-        # Continue the recursive sequence from the checkpointed OU vector and
-        # ran1s seed; without one (fresh run, or a file written without it)
-        # the sequence is replayed deterministically from st_seed
+        # Continue the recursive sequence from the checkpointed OU vector
+        # and generator state; without one (fresh run, or a file written
+        # without it) the sequence is replayed deterministically from st_seed
         comm, rank, root = get_comm_rank_root()
         if rank == root and sdata is not None:
             self.coeffs.restore(json.loads(bytes(np.asarray(sdata)).decode()))
@@ -357,5 +360,4 @@ class HITForcingPlugin(BaseSolverPlugin):
 
             self._coef.set(buf)
             self._t0.set(np.array([[n0*self.dtk]]))
-            self.coeffs.evict(n0)
             self._n0 = n0

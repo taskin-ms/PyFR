@@ -134,77 +134,62 @@ class OUForcing:
         self._cache = {doc['record']: (self.fhat(ou), doc['seed'], ou)}
 
 
-
-
-
-
-
-
 class EnergySink:
-
+    # Box averages of the injected power <rho u.f> (the sink Lambda) and of
+    # <rho E>: integrated per element with the solution-point quadrature,
+    # then summed over element types and MPI ranks
     def __init__(self, intg, tplargs, extrns):
-        self.backend = backend = intg.backend
-        self._ele_banks = intg.system.ele_banks
-        self._extrns = extrns
+        self.backend = be = intg.backend
+        be.pointwise.register('pyfr.plugins.solver.kernels.hitforcing')
 
-        backend.pointwise.register(
-            'pyfr.plugins.solver.kernels.hitforcingwork'
-        )
+        # Forcing macro with the work term but not the sink, so that rho u.f
+        # is formed exactly as in the right-hand side
+        tplargs = tplargs | {'hitf_work': True, 'hitf_sink': False,
+                             'hitf_integrate': True}
+        self.extrns = {'extrns': {k: s for k, (s, v) in extrns.items()},
+                       **{k: v for k, (s, v) in extrns.items()}}
 
-        # The macro is rendered with the work term but not the sink so that
-        # it forms rho*u.f exactly as the source kernel does
-        efrst = next(iter(intg.system.ele_map.values()))
-        self._tplargs = tplargs | {'hitf_work': True, 'hitf_sink': False,
-                                   'nvars': efrst.nvars}
-
-        self._edata, vol = [], 0.0
-        for ename, eles in intg.system.ele_map.items():
+        # Kernel arguments per element type, with weights = quadrature
+        # weights times |J|
+        self.etypes, vol = [], 0.0
+        for (ename, eles), banks in zip(intg.system.ele_map.items(),
+                                        intg.system.ele_banks):
             rname = intg.cfg.get(f'solver-elements-{ename}', 'soln-pts')
             r = get_quadrule(ename, rname, eles.nupts)
-
-            m0 = eles.shape.ubasis.nodal_basis_at(r.pts)
-            if not np.allclose(m0, np.eye(eles.nupts)):
+            if not np.allclose(eles.shape.ubasis.nodal_basis_at(r.pts),
+                               np.eye(eles.nupts)):
                 raise ValueError('energy = work-sink requires solution '
                                  'points that form a quadrature rule')
 
-            wts = r.wts[:, None] / eles.rcpdjac_at_np('upts')
-            vol += wts.sum()
+            w = r.wts[:, None] / eles.rcpdjac_at_np('upts')
+            vol += w.sum()
+            self.etypes.append((banks, {
+                'tplargs': tplargs | {'nvars': eles.nvars},
+                'dims': [eles.nupts, eles.neles],
+                'ploc': eles.ploc_at('upts'),
+                'wts': be.const_matrix(w.astype(be.fpdtype)),
+                'out': be.matrix((2, eles.neles), tags={'align'})
+            }))
 
-            self._edata.append((
-                [eles.nupts, eles.neles], eles.ploc_at('upts'),
-                backend.const_matrix(wts.astype(backend.fpdtype)),
-                backend.matrix((2, eles.neles), tags={'align'})
-            ))
-
-        comm, rank, root = get_comm_rank_root()
-        self._vol = comm.allreduce(vol, op=mpi.SUM)
+        self.vol = get_comm_rank_root()[0].allreduce(vol, op=mpi.SUM)
 
     @memoize
-    def _get_kerns(self, uidx):
-        kerns = []
-        for (dims, ploc, wts, out), banks in zip(self._edata, self._ele_banks):
-            kerns.append(self.backend.pointwise.hitforcingwork(
-                tplargs=self._tplargs, dims=dims,
-                extrns={k: s for k, (s, v) in self._extrns.items()},
-                u=banks[uidx], ploc=ploc, wts=wts, out=out,
-                **{k: v for k, (s, v) in self._extrns.items()}
-            ))
-
-        return kerns
+    def kernels(self, uidx):
+        return [self.backend.pointwise.hitforcing(u=banks[uidx], **args,
+                                                  **self.extrns)
+                for banks, args in self.etypes]
 
     def __call__(self, intg):
-        kerns = self._get_kerns(intg.idxcurr)
+        kerns = self.kernels(intg.idxcurr)
         for k in kerns:
             k.bind(t=intg.tcurr)
         self.backend.run_kernels(kerns)
 
-        local = sum(out.get().sum(axis=1) for *_, out in self._edata)
+        total = sum(args['out'].get().sum(axis=1) for _, args in self.etypes)
+        get_comm_rank_root()[0].Allreduce(mpi.IN_PLACE, total, op=mpi.SUM)
 
-        comm, rank, root = get_comm_rank_root()
-        comm.Allreduce(mpi.IN_PLACE, local, op=mpi.SUM)
-
-        pin, emean = local / self._vol
-        return float(pin), float(emean)
+        p_in, e_mean = total / self.vol
+        return float(p_in), float(e_mean)
 
 
 class HITForcingPlugin(BaseSolverPlugin):

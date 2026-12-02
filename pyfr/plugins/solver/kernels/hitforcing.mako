@@ -1,3 +1,6 @@
+## Standalone (EnergySink) the file is a kernel module; pasted into the
+## right-hand side it only provides the hitforcing macro
+<%inherit file="${'base' if context.get('hitf_integrate') else None}"/>
 <%namespace module='pyfr.backends.base.makoutil' name='pyfr'/>
 <%
     nm = len(hitf_modes)
@@ -62,3 +65,20 @@
     src[4] += u[1]*((fpdtype_t) fx) + u[2]*((fpdtype_t) fy) + u[3]*((fpdtype_t) fz);
 % endif
 </%pyfr:macro>
+
+## Per-element integrals of rho u.f (formed exactly as in the right-hand side)
+## and of rho E, summed by EnergySink into the box averages
+% if context.get('hitf_integrate'):
+<%pyfr:kernel name='hitforcing' ndim='2'
+              t='scalar fpdtype_t'
+              u='in fpdtype_t[${str(nvars)}]'
+              ploc='in fpdtype_t[3]'
+              wts='in fpdtype_t'
+              out='out broadcast-col reduce(sum) fpdtype_t[2]'>
+    fpdtype_t src[${nvars}] = {};
+    ${pyfr.expand('hitforcing', 't', 'u', 'ploc', 'src')};
+
+    out[0] = wts*src[4];
+    out[1] = wts*u[4];
+</%pyfr:kernel>
+% endif

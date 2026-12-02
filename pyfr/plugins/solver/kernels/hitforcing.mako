@@ -3,7 +3,6 @@
 <%inherit file="${'base' if context.get('hitf_integrate') else None}"/>
 <%namespace module='pyfr.backends.base.makoutil' name='pyfr'/>
 <%
-    nm = len(hitf_modes)
     kmax = max(abs(c) for k in hitf_modes for c in k)
 
     def fl(v):
@@ -16,12 +15,9 @@
 %>
 
 <%pyfr:macro name='hitforcing' params='t, u, ploc, src' externs='hitf_c, hitf_t0, hitf_lam'>
-    // Locate t within the knot window; done in fpdtype_t as t may be large
-    fpdtype_t s = (t - hitf_t0[0][0])*${hitf_rdtk};
-    int j = (int) s;
+    // Row of the window holding t; done in fpdtype_t as t may be large
+    int j = (int) ((t - hitf_t0[0][0])*${hitf_rdtk});
     j = (j < 0) ? 0 : ((j > ${hitf_nrow - 1}) ? ${hitf_nrow - 1} : j);
-    float w = (float) (s - j);
-    w = (w < 0.0f) ? 0.0f : ((w > 1.0f) ? 1.0f : w);
 
     // e^{i*n*x_d} for n = 1 .. kmax via angle addition from one sin/cos
 % for d in range(3):
@@ -49,13 +45,13 @@
     er = tr;
   % endfor
   % for c, fv in enumerate(['fx', 'fy', 'fz']):
-    fr = hitf_c[j][${6*m + 2*c}] + w*hitf_c[j][${6*nm + 6*m + 2*c}];
-    fi = hitf_c[j][${6*m + 2*c + 1}] + w*hitf_c[j][${6*nm + 6*m + 2*c + 1}];
+    fr = hitf_c[j][${6*m + 2*c}];
+    fi = hitf_c[j][${6*m + 2*c + 1}];
     ${fv} += fr*er - fi*ei;
   % endfor
 % endfor
 
-    fpdtype_t rho = ${'u[0]' if hitf_rhoref is None else hitf_rhoref};
+    fpdtype_t rho = u[0];
     src[1] += rho*((fpdtype_t) fx);
     src[2] += rho*((fpdtype_t) fy);
     src[3] += rho*((fpdtype_t) fz);

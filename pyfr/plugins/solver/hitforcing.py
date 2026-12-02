@@ -108,14 +108,11 @@ class OUForcing:
 
     def window(self, n0, nrow):
        
-        nm = len(self.modes)
-        buf = np.zeros((nrow, 12*nm))
-        for j in range(nrow):
-            a = self.record(n0 + j)[0]
-            buf[j, :6*nm] = np.stack([a.real, a.imag], axis=-1).ravel()
+        fhat = [self.record(n0 + j)[0] for j in range(nrow)]
         self._cache = {n: v for n, v in self._cache.items() if n >= n0}
 
-        return buf
+        return np.array([np.stack([a.real, a.imag], axis=-1).ravel()
+                         for a in fhat])
 
     def state(self, n):
        
@@ -213,33 +210,24 @@ class HITForcingPlugin(BaseSolverPlugin):
         self.dtk = dtk = self.coeffs.dt
         nmodes = len(self.coeffs.modes)
 
-        # Knot rows needed to cover all stage times of one step
-        dtmax = getattr(intg, 'dtmax', float('inf'))
-        dtref = dtmax if math.isfinite(dtmax) else intg.dt
-        nrow = max(2, math.ceil(2*dtref / dtk) + 1)
-        self.nrow = nrow = cfg.getint(sect, 'knot-window', nrow)
+       
+        self.nrow = nrow = 2
 
-        # Per-knot coefficients in single precision; window start in full
+        # Window of records in single precision; its start time in full
         backend = intg.backend
-        self._coef = backend.matrix((nrow, 12*nmodes), dtype=np.float32)
+        self._coef = backend.matrix((nrow, 6*nmodes), dtype=np.float32)
         self._t0 = backend.matrix((1, 1))
         self._n0 = None
-
-        # The sequence is recursive, so the window is filled in setup() once a
-        # checkpointed state, if any, has been restored (on restart plugins
-        # are not called before the first step)
         self._tinit = (intg.tcurr, intg.dt)
 
-        # Momentum source rho*f with the local density, as FLASH applies it
         tplargs = {
             'hitf_modes': self.coeffs.modes.tolist(), 'hitf_nrow': nrow,
             'hitf_rdtk': 1 / dtk, 'hitf_kscale': 2*math.pi / boxlen,
-            'hitf_work': energy != 'none', 'hitf_sink': energy == 'work-sink',
-            'hitf_rhoref': None
+            'hitf_work': energy != 'none', 'hitf_sink': energy == 'work-sink'
         }
 
         extrns = {
-            'hitf_c': (f'in broadcast float[{nrow}][{12*nmodes}]', self._coef),
+            'hitf_c': (f'in broadcast float[{nrow}][{6*nmodes}]', self._coef),
             'hitf_t0': ('in broadcast fpdtype_t[1][1]', self._t0)
         }
 
@@ -249,14 +237,22 @@ class HITForcingPlugin(BaseSolverPlugin):
             self._lam = backend.matrix((1, 1))
             self._work = EnergySink(intg, tplargs, dict(extrns))
             self._tprev = None
-            self._init_stats(intg)
+
+            # Optional record of P_in, the Lambda applied over the preceding
+            # step, <rho E>_V and the residual of the mean energy budget
+            comm, rank, root = get_comm_rank_root()
+            self._stats = None
+            if rank == root and cfg.hasopt(sect, 'file'):
+                self._stats = init_csv(cfg, sect,
+                                       't,p_in,lambda,e_mean,residual',
+                                       nflush=1, isrestart=intg.isrestart)
 
             # Lambda can only be measured once the backend is committed;
             # fresh runs then call plugins, restarts do not, so evaluate it
             # ahead of the first RHS evaluation instead
             def first_rhs(*args):
                 del intg.system.rhs
-                self._update_sink(intg)
+                self.update_sink(intg)
                 intg.system.rhs(*args)
 
             intg.system.rhs = first_rhs
@@ -270,13 +266,11 @@ class HITForcingPlugin(BaseSolverPlugin):
                 eles.set_external(name, spec, value=value)
 
     def setup(self, sdata, prevcfg, serialiser):
-        # Continue the recursive sequence from the checkpointed OU vector
-        # and generator state; without one (fresh run, or a file written
-        # without it) the sequence is replayed deterministically from st_seed
+      
         comm, rank, root = get_comm_rank_root()
         if rank == root and sdata is not None:
             self.coeffs.restore(json.loads(bytes(np.asarray(sdata)).decode()))
-        self._update(*self._tinit)
+        self.update(*self._tinit)
 
         def datafn():
             doc = self.coeffs.state(self._n0)
@@ -285,24 +279,12 @@ class HITForcingPlugin(BaseSolverPlugin):
         serialiser.register(self.sprefix, datafn if rank == root else None)
 
     def __call__(self, intg):
-        self._update(intg.tcurr, intg.dt)
+        self.update(intg.tcurr, intg.dt)
 
         if self._sink:
-            self._update_sink(intg)
+            self.update_sink(intg)
 
-    def _init_stats(self, intg):
-        comm, rank, root = get_comm_rank_root()
-
-        # Optional record of P_in, the Lambda applied over the preceding
-        # step, <rho E>_V and the residual of the mean energy budget
-        if rank == root and self.cfg.hasopt(self.cfgsect, 'file'):
-            self._stats = init_csv(self.cfg, self.cfgsect,
-                                   't,p_in,lambda,e_mean,residual', nflush=1,
-                                   isrestart=intg.isrestart)
-        else:
-            self._stats = None
-
-    def _update_sink(self, intg):
+    def update_sink(self, intg):
         t = intg.tcurr
 
         # Plugins can be called more than once at the same time
@@ -326,12 +308,12 @@ class HITForcingPlugin(BaseSolverPlugin):
         self._lam.set(np.array([[pin]]))
         self._tprev, self._pprev, self._eprev = t, pin, emean
 
-    def _update(self, tcurr, dt):
+    def update(self, tcurr, dt):
         n0 = math.floor(tcurr / self.dtk)
 
         if math.floor((tcurr + dt) / self.dtk) - n0 > self.nrow - 1:
-            raise RuntimeError('Time step spans too many forcing records; '
-                               'increase knot-window')
+            raise RuntimeError('Time step spans more than two forcing '
+                               'records; dt must be below the record interval')
 
         # Coefficients only change when the window moves
         if n0 != self._n0:
@@ -340,7 +322,7 @@ class HITForcingPlugin(BaseSolverPlugin):
             if rank == root:
                 buf = self.coeffs.window(n0, self.nrow)
             else:
-                buf = np.empty((self.nrow, 12*len(self.coeffs.modes)))
+                buf = np.empty((self.nrow, 6*len(self.coeffs.modes)))
             comm.Bcast(buf, root=root)
 
             self._coef.set(buf)
